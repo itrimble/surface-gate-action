@@ -4,7 +4,7 @@ A composite GitHub Action that runs Conductor's release-surface audit from anoth
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: itrimble/surface-gate-action@v1.0.0
+- uses: itrimble/surface-gate-action@v1.2.0
   with:
     manifest: release-surfaces.toml
     project-root: .
@@ -29,5 +29,21 @@ A composite GitHub Action that runs Conductor's release-surface audit from anoth
 - The manifest and project files must be in that checkout.
 - `run-checks: "true"` executes commands from the manifest; treat the manifest as trusted.
 - The action audits only. It does not build, sign, publish, deploy, or upload.
+
+## Product lifecycle
+
+The manifest may declare `lifecycle = "development" | "staging" | "live" | "archived"`.
+The audit enforces it:
+
+- A `development` or `staging` GitHub Pages check requires `<meta name="robots" content="noindex">`.
+- A `live` page must not be noindex.
+- A non-live manifest cannot require `packaging`, `app_store`, or `gumroad` surfaces.
+- A development or staging blog post and social thread must say the product is not yet available, and must not link a store or claim it is out.
+
+`scripts/deploy_plan.py` is included for a caller's deploy step. It reads the same manifest and prints the target (`staging`, `production`, or `none`), URL, branch, `noindex`, publish flag, and blocked live surfaces:
+
+```sh
+python3 scripts/deploy_plan.py --manifest release-surfaces.toml --json
+```
 
 The source of truth is the private `itrimble/conductor` repository. This public repository distributes only the action and the generic audit script.

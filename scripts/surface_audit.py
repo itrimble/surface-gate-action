@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import re
 import subprocess
 import sys
 import tomllib
@@ -20,6 +21,15 @@ from pathlib import Path
 from typing import Any
 
 MAX_HTML_BYTES = 4 * 1024 * 1024
+LIFECYCLES = ("development", "staging", "live", "archived")
+PRELAUNCH = ("development", "staging")
+STORE_LINK = re.compile(r"(?:apps\.apple\.com|testflight\.apple\.com|gumroad\.com/l/)", re.I)
+AVAILABILITY_CLAIM = re.compile(r"\b(?:out now|available now|buy now|download now|on the App Store now)\b", re.I)
+NOT_AVAILABLE = re.compile(
+    r"(?:not (?:yet )?(?:available|on the App Store|released)|in development|coming soon"
+    r"|isn'?t (?:out|available)|is not out|hasn'?t (?:shipped|launched)|not yet shipped)",
+    re.I,
+)
 USER_AGENT = "ConductorSurfaceAudit/1.0"
 
 
@@ -75,7 +85,7 @@ def _check_website(name: str, spec: dict[str, Any], version: str, online: bool) 
     return _result(name, spec, "pass", [], [f"HTTP 200; {len(expected)} required strings present"])
 
 
-def _check_github_pages(name: str, spec: dict[str, Any], root: Path) -> dict[str, Any]:
+def _check_github_pages(name: str, spec: dict[str, Any], root: Path, lifecycle: str) -> dict[str, Any]:
     required = bool(spec.get("required", False))
     path_value = _text(spec.get("path", "docs/index.html"))
     path = _path(root, path_value)
@@ -87,10 +97,40 @@ def _check_github_pages(name: str, spec: dict[str, Any], root: Path) -> dict[str
     missing = [marker for marker in spec.get("markers", []) or [] if marker not in text]
     if missing:
         return _result(name, spec, "fail", [f"missing marker: {marker!r}" for marker in missing])
+
+    page_noindex = bool(
+        re.search(r'<meta[^>]+name=["\']robots["\'][^>]*content=["\'][^"\']*noindex', text, re.I)
+    )
+    noindex_expected = spec.get("noindex")
+    reasons = []
+    if noindex_expected is True and not page_noindex:
+        reasons.append("noindex is required but the page is indexable")
+    if noindex_expected is False and page_noindex:
+        reasons.append("noindex is forbidden on a live page")
+    if lifecycle in PRELAUNCH and not page_noindex:
+        reasons.append(f"lifecycle {lifecycle} requires noindex on the page")
+    if lifecycle == "live" and page_noindex:
+        reasons.append("lifecycle live must not set noindex")
+    if reasons:
+        return _result(name, spec, "fail", reasons)
     return _result(name, spec, "pass", [], [f"{path_value} has all markers"])
 
 
-def _check_blog(name: str, spec: dict[str, Any], root: Path, run_checks: bool) -> dict[str, Any]:
+def _prelaunch_reasons(text: str) -> list[str]:
+    """Development copy sells the idea, never a product someone can buy yet."""
+    reasons = []
+    match = STORE_LINK.search(text)
+    if match:
+        reasons.append(f"prelaunch copy links to a live store: {match.group(0)}")
+    claim = AVAILABILITY_CLAIM.search(text)
+    if claim:
+        reasons.append(f"prelaunch copy claims availability: {claim.group(0)!r}")
+    if not NOT_AVAILABLE.search(text):
+        reasons.append("prelaunch copy must say the product is not yet available")
+    return reasons
+
+
+def _check_blog(name: str, spec: dict[str, Any], root: Path, run_checks: bool, lifecycle: str = "live") -> dict[str, Any]:
     required = bool(spec.get("required", False))
     path_value = _text(spec.get("path"))
     if not path_value:
@@ -98,9 +138,13 @@ def _check_blog(name: str, spec: dict[str, Any], root: Path, run_checks: bool) -
     path = _path(root, path_value)
     if not path.exists():
         return _result(name, spec, "fail" if required else "skip", [f"missing {path_value}"])
-    words = len(path.read_text(encoding="utf-8", errors="replace").split())
+    text = path.read_text(encoding="utf-8", errors="replace")
+    words = len(text.split())
     if words < int(spec.get("min_words", 0)):
         return _result(name, spec, "fail", [f"{words} words; need {spec.get('min_words')}"])
+    reasons = _prelaunch_reasons(text) if lifecycle in PRELAUNCH else []
+    if reasons:
+        return _result(name, spec, "fail", reasons)
     check = _text(spec.get("check"))
     if check and run_checks:
         completed = subprocess.run(check, shell=True, cwd=root, capture_output=True, text=True, timeout=300)
@@ -109,7 +153,7 @@ def _check_blog(name: str, spec: dict[str, Any], root: Path, run_checks: bool) -
     return _result(name, spec, "pass", [], [f"{words} words"] + ([f"check passed: {check}"] if check and run_checks else []))
 
 
-def _check_social(name: str, spec: dict[str, Any], root: Path) -> dict[str, Any]:
+def _check_social(name: str, spec: dict[str, Any], root: Path, lifecycle: str = "live") -> dict[str, Any]:
     required = bool(spec.get("required", False))
     path_value = _text(spec.get("draft"))
     if not path_value:
@@ -137,6 +181,8 @@ def _check_social(name: str, spec: dict[str, Any], root: Path) -> dict[str, Any]
         reasons.append("no posts")
     if takeaway and takeaway not in joined:
         reasons.append("takeaway does not appear in the thread")
+    if lifecycle in PRELAUNCH:
+        reasons.extend(_prelaunch_reasons(joined))
     if reasons:
         return _result(name, spec, "fail" if required else "skip", reasons)
     return _result(name, spec, "pass", [], ["takeaway and posts look valid"])
@@ -313,7 +359,10 @@ def _check_ci(name: str, spec: dict[str, Any], root: Path) -> dict[str, Any]:
 
 def audit(manifest: dict[str, Any], root: Path, *, online: bool = False, run_checks: bool = False) -> list[dict[str, Any]]:
     version = _text(manifest.get("version"))
+    lifecycle = _text(manifest.get("lifecycle", "live")).lower()
     results = []
+    if lifecycle not in LIFECYCLES:
+        results.append(_result("lifecycle", {"required": True}, "fail", [f"unknown lifecycle {lifecycle!r}"]))
     for name, spec in manifest.get("surfaces", {}).items():
         if not isinstance(spec, dict):
             results.append(_result(name, {}, "fail", ["surface is not a table"]))
@@ -321,11 +370,11 @@ def audit(manifest: dict[str, Any], root: Path, *, online: bool = False, run_che
         if name in ("website", "domain"):
             results.append(_check_website(name, spec, version, online))
         elif name == "github_pages":
-            results.append(_check_github_pages(name, spec, root))
+            results.append(_check_github_pages(name, spec, root, lifecycle))
         elif name == "blog":
-            results.append(_check_blog(name, spec, root, run_checks))
+            results.append(_check_blog(name, spec, root, run_checks, lifecycle))
         elif name == "social":
-            results.append(_check_social(name, spec, root))
+            results.append(_check_social(name, spec, root, lifecycle))
         elif name == "packaging":
             results.append(_check_packaging(name, spec, root))
         elif name == "app_store":
@@ -338,11 +387,19 @@ def audit(manifest: dict[str, Any], root: Path, *, online: bool = False, run_che
             results.append(_check_ci(name, spec, root))
         else:
             results.append(_result(name, spec, "skip", [f"unknown surface {name!r}"]))
+
+    if lifecycle in ("development", "staging", "archived"):
+        for item in results:
+            if item["surface"] in ("packaging", "app_store", "gumroad") and item["required"]:
+                item["status"] = "fail"
+                item["reasons"].append(
+                    f"lifecycle {lifecycle} cannot require the live distribution surface {item['surface']}"
+                )
     return results
 
 
 def print_report(manifest: dict[str, Any], results: list[dict[str, Any]]) -> None:
-    print(f"project: {manifest.get('project', '?')}  version: {manifest.get('version', '?')}")
+    print(f"project: {manifest.get('project', '?')}  version: {manifest.get('version', '?')}  lifecycle: {manifest.get('lifecycle', 'live')}")
     for result in results:
         flag = "required" if result["required"] else "optional"
         print(f"[{result['status'].upper():5}] {result['surface']} ({flag})")
