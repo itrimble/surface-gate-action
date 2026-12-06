@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -234,6 +235,70 @@ def _check_gumroad(name: str, spec: dict[str, Any], root: Path, version: str, on
         return _result(name, spec, "fail" if required else "skip", reasons, notes)
     return _result(name, spec, "pass", [], notes or ["product page and files look valid"])
 
+
+def _normalize_dns_value(record_type: str, value: Any) -> str:
+    text = str(value or "").strip()
+    if record_type == "TXT":
+        return text.strip('"').replace('\"', '"')
+    if record_type in ("CNAME", "A", "AAAA", "MX", "NS"):
+        return text.rstrip(".").lower()
+    return text.lower()
+
+
+def _dns_record_matches(record_type: str, actual: Any, expected: Any) -> bool:
+    left = _normalize_dns_value(record_type, actual)
+    right = _normalize_dns_value(record_type, expected)
+    if record_type == "MX":
+        left_host = left.split()[-1] if left.split() else left
+        right_host = right.split()[-1] if right.split() else right
+        return left_host == right_host
+    return left == right
+
+
+def _check_dns(name: str, spec: dict[str, Any], online: bool) -> dict[str, Any]:
+    required = bool(spec.get("required", False))
+    if not online:
+        return _result(name, spec, "skip", ["offline; DNS check skipped"])
+    domain = _text(spec.get("domain"))
+    records = spec.get("records") or []
+    if not domain or not records:
+        return _result(name, spec, "fail" if required else "skip", ["no domain or records configured"])
+
+    resolver = _text(spec.get("resolver", "https://cloudflare-dns.com/dns-query"))
+    reasons: list[str] = []
+    notes: list[str] = []
+    for record in records:
+        record_type = _text(record.get("type")).upper()
+        record_name = _text(record.get("name", "@"))
+        expected = record.get("value")
+        fqdn = domain if record_name in ("", "@") else f"{record_name}.{domain}"
+        if not record_type or expected is None:
+            reasons.append(f"{fqdn}: missing type or value")
+            continue
+        url = f"{resolver}?name={urllib.parse.quote(fqdn)}&type={record_type}"
+        try:
+            request = urllib.request.Request(
+                url,
+                headers={"Accept": "application/dns-json", "User-Agent": USER_AGENT},
+            )
+            with urllib.request.urlopen(request, timeout=20) as response:
+                data = json.loads(response.read(MAX_HTML_BYTES).decode("utf-8", "replace"))
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
+            reasons.append(f"{fqdn} {record_type}: query failed: {error}")
+            continue
+        status = data.get("Status")
+        answers = [answer.get("data") for answer in data.get("Answer", [])]
+        if status != 0:
+            reasons.append(f"{fqdn} {record_type}: DNS status {status}")
+        elif not any(_dns_record_matches(record_type, actual, expected) for actual in answers):
+            reasons.append(f"{fqdn} {record_type}: expected {expected!r}, got {answers!r}")
+        else:
+            notes.append(f"{fqdn} {record_type} -> {expected}")
+
+    if reasons:
+        return _result(name, spec, "fail" if required else "skip", reasons, notes)
+    return _result(name, spec, "pass", [], notes)
+
 def _check_ci(name: str, spec: dict[str, Any], root: Path) -> dict[str, Any]:
     required = bool(spec.get("required", False))
     path_value = _text(spec.get("path", ".github/workflows"))
@@ -267,6 +332,8 @@ def audit(manifest: dict[str, Any], root: Path, *, online: bool = False, run_che
             results.append(_check_app_store(name, spec, root, run_checks))
         elif name == "gumroad":
             results.append(_check_gumroad(name, spec, root, version, online))
+        elif name == "dns":
+            results.append(_check_dns(name, spec, online))
         elif name == "ci":
             results.append(_check_ci(name, spec, root))
         else:
