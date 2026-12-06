@@ -1,0 +1,58 @@
+name: Conductor Surface Gate
+description: Audit a release-surfaces.toml manifest with Conductor's surface audit.
+author: Ian Trimble
+
+branding:
+  icon: check-circle
+  color: purple
+
+inputs:
+  manifest:
+    description: Path to the release-surfaces.toml manifest, relative to the caller workspace.
+    required: false
+    default: release-surfaces.toml
+  project-root:
+    description: Project root that the manifest paths resolve against.
+    required: false
+    default: "."
+  online:
+    description: Enable website and domain HTTP checks.
+    required: false
+    default: "false"
+  run-checks:
+    description: Run declared check commands such as the Product Diary blog check or an asc check.
+    required: false
+    default: "false"
+  validate-only:
+    description: Validate the manifest without auditing the surfaces.
+    required: false
+    default: "false"
+  python-version:
+    description: Python version used for the audit.
+    required: false
+    default: "3.12"
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Audit release surfaces
+      shell: bash
+      run: |
+        set -euo pipefail
+        args=(--manifest "${{ inputs.manifest }}" --project-root "${{ inputs.project-root }}")
+        if [ "${{ inputs.validate-only }}" = "true" ]; then
+          args+=(--validate)
+        else
+          if [ "${{ inputs.online }}" = "true" ]; then
+            args+=(--online)
+          fi
+          if [ "${{ inputs.run-checks }}" = "true" ]; then
+            args+=(--run-checks)
+          fi
+        fi
+        python3 "${{ github.action_path }}/scripts/surface_audit.py" "${args[@]}"
