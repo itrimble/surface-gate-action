@@ -4,7 +4,7 @@ A composite GitHub Action that runs Conductor's release-surface audit from anoth
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: itrimble/surface-gate-action@v1.2.0
+- uses: itrimble/surface-gate-action@v1.3.0
   with:
     manifest: release-surfaces.toml
     project-root: .
@@ -39,6 +39,18 @@ The audit enforces it:
 - A `live` page must not be noindex.
 - A non-live manifest cannot require `packaging`, `app_store`, or `gumroad` surfaces.
 - A development or staging blog post and social thread must say the product is not yet available, and must not link a store or claim it is out.
+
+## Trailers
+
+A manifest may declare `[surfaces.trailer]`. The audit verifies the rendered
+manifest, lifecycle, declared formats, posters, sha256 hashes, duration range,
+and pre-launch copy. `scripts/render_trailer.py` is included to produce the
+files: one TOML spec renders landscape, portrait, and square cuts with posters.
+It needs Python, Pillow, and ffmpeg.
+
+```sh
+python3 scripts/render_trailer.py --spec assets/trailer/trailer.toml
+```
 
 `scripts/deploy_plan.py` is included for a caller's deploy step. It reads the same manifest and prints the target (`staging`, `production`, or `none`), URL, branch, `noindex`, publish flag, and blocked live surfaces:
 

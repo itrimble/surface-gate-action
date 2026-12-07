@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import re
 import subprocess
@@ -186,6 +187,53 @@ def _check_social(name: str, spec: dict[str, Any], root: Path, lifecycle: str = 
     if reasons:
         return _result(name, spec, "fail" if required else "skip", reasons)
     return _result(name, spec, "pass", [], ["takeaway and posts look valid"])
+
+
+def _check_trailer(name: str, spec: dict[str, Any], root: Path, lifecycle: str) -> dict[str, Any]:
+    required = bool(spec.get("required", False))
+    directory = _text(spec.get("directory", "assets/trailer"))
+    formats = spec.get("formats") or ["landscape", "portrait", "square"]
+    manifest_path = _path(root, f"{directory}/trailer-manifest.json")
+    if not manifest_path.exists():
+        return _result(name, spec, "fail" if required else "skip", [f"missing {directory}/trailer-manifest.json"])
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return _result(name, spec, "fail", [f"cannot parse trailer manifest: {error}"])
+
+    reasons = []
+    if _text(manifest.get("lifecycle")).lower() != lifecycle:
+        reasons.append(f"trailer lifecycle {manifest.get('lifecycle')!r} does not match {lifecycle!r}")
+    minimum = float(spec.get("min_seconds", 10))
+    maximum = float(spec.get("max_seconds", 120))
+    rendered = manifest.get("formats") or {}
+    for fmt in formats:
+        entry = rendered.get(fmt)
+        if not isinstance(entry, dict):
+            reasons.append(f"missing rendered format {fmt!r}")
+            continue
+        file_name = _text(entry.get("file", f"{fmt}.mp4"))
+        path = _path(root, f"{directory}/{file_name}")
+        if not path.exists():
+            reasons.append(f"missing {directory}/{file_name}")
+            continue
+        expected = _text(entry.get("sha256"))
+        if expected:
+            actual = hashlib.sha256(path.read_bytes()).hexdigest()
+            if actual != expected:
+                reasons.append(f"{file_name} sha256 does not match the manifest")
+        seconds = float(entry.get("seconds", 0))
+        if seconds < minimum or seconds > maximum:
+            reasons.append(f"{file_name} is {seconds}s; expected {minimum}-{maximum}s")
+        poster_name = _text(entry.get("poster"))
+        if poster_name and not _path(root, f"{directory}/{poster_name}").exists():
+            reasons.append(f"missing poster {directory}/{poster_name}")
+    if lifecycle in PRELAUNCH:
+        reasons.extend(_prelaunch_reasons(" ".join(_text(text) for text in manifest.get("captions", []))))
+    if reasons:
+        return _result(name, spec, "fail", reasons)
+    seconds = max((float(rendered.get(fmt, {}).get("seconds", 0)) for fmt in formats), default=0)
+    return _result(name, spec, "pass", [], [f"{len(formats)} format(s), {seconds:g}s"])
 
 
 def _check_packaging(name: str, spec: dict[str, Any], root: Path) -> dict[str, Any]:
@@ -375,6 +423,8 @@ def audit(manifest: dict[str, Any], root: Path, *, online: bool = False, run_che
             results.append(_check_blog(name, spec, root, run_checks, lifecycle))
         elif name == "social":
             results.append(_check_social(name, spec, root, lifecycle))
+        elif name == "trailer":
+            results.append(_check_trailer(name, spec, root, lifecycle))
         elif name == "packaging":
             results.append(_check_packaging(name, spec, root))
         elif name == "app_store":
